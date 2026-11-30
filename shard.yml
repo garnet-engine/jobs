@@ -1,0 +1,7 @@
+name: garnet-jobs
+description: Garnet threading primitives - the shared job pool, frame pipelines, command queues and owner-thread release queues
+version: 1.0.0
+crystal: ">= 1.19.1"
+license: MIT
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
