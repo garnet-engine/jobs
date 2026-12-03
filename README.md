@@ -10,7 +10,9 @@ use it without the ECS. `require "garnet-ecs"` also loads it.
   `Future#join` (waits without running the job here), `worker_index`,
   `idle?`). `Jobs::Task` plus `dispatch(task, count, chunk_size:)` is the
   reusable, allocation-free form of `dispatch` for hot native task systems
-  (Box2D).
+  (Box2D). With `profiling = true`, workers time what they run and
+  `stats` returns the cumulative `completed` count and `busy` time, which
+  profiling builds sample per frame.
 - `Garnet::Pipeline(T)`: hands one value per frame to a consumer on its own
   owner thread, with back-pressure.
 - `Garnet::CommandQueue(T)`: a bounded, lock-free, allocation-free
