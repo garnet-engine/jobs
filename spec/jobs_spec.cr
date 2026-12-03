@@ -168,6 +168,27 @@ describe Garnet::Jobs do
     jobs.try &.close
   end
 
+  it "times worker activity only while profiling" do
+    jobs = Garnet::Jobs.new(2)
+    jobs.stats.should eq(Garnet::Jobs::Stats.new(0_i64, Time::Span.zero))
+    jobs.submit { 1 }.wait
+    jobs.stats.completed.should eq(0)
+    jobs.profiling = true
+    futures = Array.new(8) { jobs.submit { sleep 1.millisecond; 1 } }
+    futures.sum(&.wait).should eq(8)
+    stats = jobs.stats
+    if Garnet::Jobs::PARALLEL
+      # Workers ran at least one of them; the rest ran on the caller.
+      stats.completed.should be > 0
+      stats.busy.should be >= 1.millisecond
+    else
+      stats.completed.should eq(0)
+      stats.busy.should eq(Time::Span.zero)
+    end
+  ensure
+    jobs.try &.close
+  end
+
   it "rejects work after close" do
     jobs = Garnet::Jobs.new(2)
     jobs.close

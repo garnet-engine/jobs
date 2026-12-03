@@ -115,6 +115,18 @@ module Garnet
     # instead of paying a wake-up. `Time::Span.zero` parks at once.
     property spin : Time::Span = DEFAULT_SPIN
 
+    # Cumulative worker activity, read with `#stats`.
+    #
+    # *completed* counts work items workers finished and *busy* is the time
+    # they spent running them, summed over workers. Work the calling thread
+    # runs itself is not included: it shows up in the caller's own timing.
+    record Stats, completed : Int64, busy : Time::Span
+
+    # Whether workers time the work they run, for `#stats`. Off by default;
+    # when on, each work item a worker takes costs two clock reads and two
+    # atomic adds. Profiling builds turn it on.
+    property? profiling = false
+
     # Bounded FIFO of queued work, guarded by `@guard`. Preallocated, so
     # queuing never allocates.
     @ring : Array(Work?)
@@ -137,6 +149,8 @@ module Garnet
     @bells : Array(Channel(Nil))
     @exited : WaitGroup
     @worker_fibers = [] of Fiber?
+    @completed = Atomic(Int64).new(0)
+    @busy_nanoseconds = Atomic(Int64).new(0)
 
     # Creates a pool with *workers* threads and room for *capacity* queued
     # jobs. Builds without `-Dpreview_mt` ignore *workers* and run inline.
@@ -171,6 +185,13 @@ module Garnet
     # (futures and dispatched batches the caller hasn't finished itself).
     def busy : Int32
       ::Math.max(@busy.get(:acquire), 0)
+    end
+
+    # Work items finished by workers and their summed run time since the pool
+    # started, while `#profiling?` was on. Subtract two snapshots for a
+    # frame's share.
+    def stats : Stats
+      Stats.new(@completed.get(:relaxed), @busy_nanoseconds.get(:relaxed).nanoseconds)
     end
 
     # Reports whether no worker has queued or running work. `GCPolicy`
@@ -458,7 +479,14 @@ module Garnet
       loop do
         if work = take?
           recruit(work, RECRUIT_FAN_OUT) if work.is_a?(Chunked)
-          work.work
+          if profiling?
+            started = Time.instant
+            work.work
+            @busy_nanoseconds.add((Time.instant - started).total_nanoseconds.to_i64, :relaxed)
+            @completed.add(1, :relaxed)
+          else
+            work.work
+          end
           work.dequeued
           @busy.sub(1, :acquire_release)
         elsif closed?
