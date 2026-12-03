@@ -27,6 +27,11 @@ module Garnet
   #
   # `#enqueue` is thread-safe. `#drain` runs releases on the calling thread
   # and should only be called by the owner.
+  #
+  # An owner thread that exits calls `ReleaseQueue.retire` first, after
+  # closing its native resources. That runs what is left, drops the thread's
+  # queue from the registry, and makes later releases for that thread run
+  # wherever they are finalized, since nothing else uses its resources.
   class ReleaseQueue
     # Registry entry; allocated before the lock is taken.
     # :nodoc:
@@ -56,6 +61,9 @@ module Garnet
     @@entries : Entry? = nil
 
     # Returns the queue drained by *thread*, creating it on first use.
+    #
+    # For a retired thread (see `.retire`) it returns an unregistered,
+    # retired queue whose `#enqueue` runs releases at once.
     def self.for(thread : Thread) : ReleaseQueue
       id = thread.object_id
       if found = find(id)
@@ -67,10 +75,45 @@ module Garnet
         if existing = find_locked(id)
           return existing
         end
-        entry.next = @@entries
-        @@entries = entry
+        if thread.__garnet_release_queue_retired?
+          created.mark_retired
+        else
+          entry.next = @@entries
+          @@entries = entry
+        end
       end
       created
+    end
+
+    # Retires *thread*'s queue: runs every release still queued for it on
+    # the calling thread, removes the queue from the registry, and from then
+    # on runs releases enqueued for *thread* immediately, on whichever thread
+    # enqueues them. Returns how many releases ran.
+    #
+    # Owner threads (render, audio, physics, simulation) call it as they
+    # exit, after closing their native resources, so exited threads don't
+    # keep registry entries: `Garnet::ReleaseQueue.retire` at the end of the
+    # thread's body. Another thread may retire *thread* after joining it.
+    # Retiring a thread that is still using its resources is a mistake,
+    # because later releases would no longer run on it.
+    def self.retire(thread : Thread = Thread.current) : Int32
+      id = thread.object_id
+      removed = @@lock.synchronize do
+        thread.__garnet_release_queue_retired = true
+        remove_locked(id)
+      end
+      removed ? removed.retire : 0
+    end
+
+    # Returns how many threads have a registered (unretired) queue.
+    def self.registered : Int32
+      count = 0
+      entry = @@lock.synchronize { @@entries }
+      while entry
+        count += 1
+        entry = entry.next
+      end
+      count
     end
 
     # Returns the calling thread's queue.
@@ -99,6 +142,24 @@ module Garnet
       @@lock.synchronize { find_locked(id) }
     end
 
+    private def self.remove_locked(id : UInt64) : ReleaseQueue?
+      previous = nil
+      entry = @@entries
+      while entry
+        if entry.thread_id == id
+          if previous
+            previous.next = entry.next
+          else
+            @@entries = entry.next
+          end
+          return entry.queue
+        end
+        previous = entry
+        entry = entry.next
+      end
+      nil
+    end
+
     private def self.find_locked(id : UInt64) : ReleaseQueue?
       entry = @@entries
       while entry
@@ -122,6 +183,7 @@ module Garnet
     # Newest first.
     @head : Node? = nil
     @size = 0
+    @retired = false
 
     # :nodoc:
     protected def initialize(@owner : Thread)
@@ -131,13 +193,23 @@ module Garnet
     #
     # Safe from any thread, including inside a finalizer. *block* must not
     # capture the object being finalized; capture its native handles instead.
+    #
+    # On a retired queue (see `.retire`) *block* runs at once instead.
     def enqueue(&block : -> Nil) : Nil
       node = Node.new(block)
-      @lock.synchronize do
+      queued = @lock.synchronize do
+        next false if @retired
         node.next = @head
         @head = node
         @size += 1
+        true
       end
+      run(node) unless queued
+    end
+
+    # Reports whether the owner thread retired this queue (see `.retire`).
+    def retired? : Bool
+      @lock.synchronize { @retired }
     end
 
     # Returns the number of queued releases.
@@ -157,6 +229,22 @@ module Garnet
       unless Thread.current.same?(@owner)
         raise Error.new("ReleaseQueue#drain must run on its owner thread; call Garnet::ReleaseQueue.drain_current from the owner instead")
       end
+      run_queued
+    end
+
+    # :nodoc:
+    protected def mark_retired : Nil
+      @retired = true
+    end
+
+    # :nodoc:
+    # Stops queueing, then runs what was queued, on the calling thread.
+    protected def retire : Int32
+      @lock.synchronize { @retired = true }
+      run_queued
+    end
+
+    private def run_queued : Int32
       count = 0
       # Releases may enqueue more (or trigger finalizers that do); keep going
       # until the queue stays empty.
@@ -178,16 +266,25 @@ module Garnet
         while node = ordered
           ordered = node.next
           count += 1
-          begin
-            node.action.call
-            @released += 1
-          rescue ex
-            @failures += 1
-            @last_error = ex
-          end
+          run(node)
         end
       end
       count
     end
+
+    private def run(node : Node) : Nil
+      node.action.call
+      @released += 1
+    rescue ex
+      @failures += 1
+      @last_error = ex
+    end
   end
+end
+
+class Thread
+  # :nodoc:
+  # Set by `Garnet::ReleaseQueue.retire`. Kept on the thread itself so a
+  # later thread whose object reuses the same address isn't mistaken for it.
+  property? __garnet_release_queue_retired = false
 end
