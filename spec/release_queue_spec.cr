@@ -107,7 +107,8 @@ describe Garnet::ReleaseQueue do
     ran.should eq(["queued"])
     Garnet::ReleaseQueue.registered.should eq(registered_inside - 1)
 
-    old = queue || fail("the owner thread never reported its queue")
+    old = queue
+    fail("the owner thread never reported its queue") unless old
     old.retired?.should be_true
     # A finalizer still holding the old queue runs its release immediately.
     old.enqueue { ran << "late"; nil }
