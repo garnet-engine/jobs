@@ -16,7 +16,9 @@ use it without the ECS. `require "garnet-ecs"` also loads it.
 - `Garnet::CommandQueue(T)`: a bounded, lock-free, allocation-free
   single-producer single-consumer ring.
 - `Garnet::ReleaseQueue`: native releases deferred from GC finalizers to the
-  resource's owner thread.
+  resource's owner thread. An owner thread calls `Garnet::ReleaseQueue.retire`
+  as it exits: leftover releases run, its registry entry goes away, and later
+  releases for it run wherever they are finalized.
 - `Garnet::GCRuntime`: bdwgc scheduling switches (automatic collection on
   and off, explicit and unmapping collections, parallel marker start-up,
   `GC_do_blocking`), native-memory pressure accounting and a non-allocating
