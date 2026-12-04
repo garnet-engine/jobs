@@ -497,6 +497,17 @@ module Garnet
         end
       end
     ensure
+      {% if flag?(:execution_context) %}
+        # Each worker has its own `Isolated` thread, which ends here. Systems
+        # and jobs may have created thread-owned resources on it, so retire
+        # its release queue. Legacy `-Dpreview_mt` workers share threads.
+        begin
+          Garnet::ReleaseQueue.retire
+        rescue ex
+          # A failed release must not keep `#close` from joining the worker.
+          ex.inspect_with_backtrace(STDERR)
+        end
+      {% end %}
       @exited.done
     end
 

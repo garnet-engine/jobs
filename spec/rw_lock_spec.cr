@@ -19,8 +19,10 @@ describe Garnet::RWLock do
             break if ok
           end
           deadline = Time.instant + 1.second
+          # A raw `Thread` has no execution context, so it can't use the
+          # fiber `sleep`; sleep the OS thread instead.
           while entered.get < 4 && Time.instant < deadline
-            sleep 1.millisecond
+            Thread.sleep(1.millisecond)
           end
           active.sub(1)
         end

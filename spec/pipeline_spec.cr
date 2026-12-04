@@ -118,6 +118,25 @@ describe Garnet::Pipeline do
     end
   end
 
+  {% if flag?(:execution_context) %}
+    it "retires the consumer thread's release queue after teardown" do
+      before = Garnet::ReleaseQueue.registered
+      ran_on = Atomic(UInt64).new(0)
+      consumer = Atomic(UInt64).new(0)
+      pipeline = Garnet::Pipeline(Int32).new("spec.retire",
+        teardown: -> { consumer.set(Thread.current.object_id); nil }) do |_value|
+        # A resource owned by the consumer thread, released by a finalizer
+        # after the consumer's last drain.
+        Garnet::ReleaseQueue.current.enqueue { ran_on.set(Thread.current.object_id); nil }
+      end
+      pipeline.push(1)
+      pipeline.close
+      ran_on.get.should eq(consumer.get)
+      ran_on.get.should_not eq(Thread.current.object_id)
+      Garnet::ReleaseQueue.registered.should eq(before)
+    end
+  {% end %}
+
   it "validates depth" do
     expect_raises(ArgumentError, /depth/) { Garnet::Pipeline(Int32).new("bad", depth: 0) { } }
   end
