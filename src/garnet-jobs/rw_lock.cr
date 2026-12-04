@@ -72,10 +72,13 @@ module Garnet
     end
 
     def unlock_read : Nil
-      prev = @state.sub(1, :acquire_release)
+      # Sequentially consistent, paired with `lock_write`'s increment of
+      # `@waiting_writers` and CAS of `@state`, so neither StoreLoad can
+      # reorder and lose the wake-up when the final reader exits.
+      prev = @state.sub(1, :sequentially_consistent)
       raise "RWLock#unlock_read called without holding read lock" if prev <= 0
       # Only touch the mutex/condvar when the final reader exits and a writer is waiting.
-      if prev == 1 && @waiting_writers.get(:acquire) > 0
+      if prev == 1 && @waiting_writers.get(:sequentially_consistent) > 0
         @mutex.synchronize { @cond.broadcast }
       end
     end
@@ -85,10 +88,10 @@ module Garnet
       return if try_lock_write?
 
       @mutex.synchronize do
-        @waiting_writers.add(1, :acquire_release)
+        @waiting_writers.add(1, :sequentially_consistent)
         begin
           loop do
-            _, ok = @state.compare_and_set(0, -1, :acquire_release, :relaxed)
+            _, ok = @state.compare_and_set(0, -1, :sequentially_consistent, :sequentially_consistent)
             return if ok
             @cond.wait(@mutex)
           end

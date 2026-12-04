@@ -88,24 +88,27 @@ describe Garnet::Jobs do
 
   it "try_submit never runs the job on the caller and reports a full queue" do
     jobs = Garnet::Jobs.new(1, capacity: 1)
-    caller = Thread.current
+    caller = Fiber.current
     unless jobs.parallel?
       ran = false
       jobs.try_submit { ran = true }.should be_nil
       ran.should be_false
       next
     end
-    gate = Thread::Mutex.new
+    # Fiber-aware waits throughout: with CRYSTAL_WORKERS=1, legacy
+    # -Dpreview_mt runs the worker on this thread, so it only gets to run
+    # while this fiber yields.
+    gate = Mutex.new
     started = Atomic(Bool).new(false)
     running, queued = gate.synchronize do
       # The single worker takes the first job and blocks on the gate; the
       # second fills the queue; the third has nowhere to go.
-      first = jobs.try_submit { started.set(true); gate.synchronize { Thread.current.same?(caller) } }
+      first = jobs.try_submit { started.set(true); gate.synchronize { Fiber.current.same?(caller) } }
       first.should_not be_nil
       until started.get
-        Thread.yield
+        Fiber.yield
       end
-      second = jobs.try_submit { Thread.current.same?(caller) }
+      second = jobs.try_submit { Fiber.current.same?(caller) }
       second.should_not be_nil
       jobs.try_submit { 3 }.should be_nil
       first.not_nil!.done?.should be_false
@@ -206,6 +209,65 @@ describe Garnet::Jobs do
     Garnet::Jobs.chunk_count(9, 4).should eq(3)
   end
 
+  {% if flag?(:preview_mt) && !flag?(:execution_context) %}
+    it "keeps legacy -Dpreview_mt workers off the caller's thread and apart" do
+      total_threads = Garnet::LegacyMT.thread_count
+      others = total_threads - 1
+      # A plain `spawn` picks its thread from how many fibers this thread
+      # started before, so sweep every phase modulo thread_count.
+      total_threads.times do |earlier|
+        earlier.times { spawn { } }
+        Fiber.yield
+        jobs = Garnet::Jobs.new(3)
+        seen = [] of Thread
+        lock = Mutex.new
+        arrived = Atomic(Int32).new(0)
+        futures = Array.new(jobs.worker_count) do
+          jobs.try_submit do
+            lock.synchronize { seen << Thread.current }
+            arrived.add(1)
+            # Hold this worker until every worker has a job, so each runs one.
+            until arrived.get == jobs.worker_count
+              Fiber.yield
+            end
+          end.not_nil!
+        end
+        futures.each(&.join)
+        jobs.close
+        seen.size.should eq(3)
+        if others > 0
+          seen.none?(&.same?(Thread.current)).should be_true
+          seen.uniq.size.should eq(::Math.min(3, others))
+        end
+      end
+    end
+
+    it "never pins a 1-worker legacy -Dpreview_mt pool onto the caller's thread" do
+      total_threads = Garnet::LegacyMT.thread_count
+      next if total_threads < 2
+      caller = Thread.current
+      # Regression for CI hangs: sweeping every prior spawn phase ensures a
+      # blocking OS mutex on the caller never deadlocks a 1-worker pool.
+      total_threads.times do |earlier|
+        earlier.times { spawn { } }
+        Fiber.yield
+        jobs = Garnet::Jobs.new(1, capacity: 1)
+        gate = Thread::Mutex.new
+        started = Atomic(Bool).new(false)
+        future = gate.synchronize do
+          submitted = jobs.try_submit { started.set(true); gate.synchronize { Thread.current.same?(caller) } }
+          submitted.should_not be_nil
+          until started.get
+            Thread.yield
+          end
+          submitted.not_nil!
+        end
+        future.join.should be_false
+        jobs.close
+      end
+    end
+  {% end %}
+
   # Legacy -Dpreview_mt may run with CRYSTAL_WORKERS=1, so only execution
   # contexts guarantee extra threads.
   {% if flag?(:execution_context) %}
@@ -261,8 +323,11 @@ describe "Garnet::Jobs wake-up" do
     jobs.parallel_for(64, chunk_size: 1) do |_range, chunk|
       owners[chunk] = jobs.worker_index
       # Long enough that recruited workers arrive before the caller is done.
+      # Yielding lets workers that share a thread with this chunk's runner
+      # (legacy -Dpreview_mt with fewer threads than workers) take chunks too.
       deadline = Time.instant + 2.milliseconds
       while Time.instant < deadline
+        Fiber.yield
       end
     end
     owners.all?(&.>=(0)).should be_true

@@ -45,8 +45,15 @@ describe Garnet::Pipeline do
         if !threaded
           recorder.threads.first.should eq(Thread.current.object_id)
         elsif Garnet::Jobs::EXECUTION_CONTEXTS
-          # Legacy -Dpreview_mt may schedule the consumer on the main thread.
           recorder.threads.first.should_not eq(Thread.current.object_id)
+        else
+          {% if flag?(:preview_mt) && !flag?(:execution_context) %}
+            # Legacy -Dpreview_mt places the consumer off the caller thread
+            # whenever another scheduler thread exists.
+            if Garnet::LegacyMT.thread_count > 1
+              recorder.threads.first.should_not eq(Thread.current.object_id)
+            end
+          {% end %}
         end
       end
 

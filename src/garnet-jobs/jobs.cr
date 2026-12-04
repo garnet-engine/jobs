@@ -1,4 +1,5 @@
 require "wait_group"
+require "./legacy_mt"
 
 # Base class for errors raised by Garnet's engine-level APIs.
 class Garnet::Error < Exception
@@ -58,8 +59,9 @@ module Garnet
     DEFAULT_SEQUENTIAL_THRESHOLD = 8192
 
     # Default `#spin`: how long an idle worker polls before parking. Zero
-    # under legacy `-Dpreview_mt`, where workers are fibers that share
-    # threads with other fibers, including the main one.
+    # under legacy `-Dpreview_mt`, where workers are fibers that may share
+    # threads with other fibers (and with the main one when `CRYSTAL_WORKERS`
+    # is 1).
     DEFAULT_SPIN = {{ flag?(:execution_context) ? "50.microseconds".id : "Time::Span.zero".id }}
 
     # Default smallest chunk handed to one worker by `World#par_query`.
@@ -92,9 +94,9 @@ module Garnet
       {% if flag?(:execution_context) %}
         (Fiber::ExecutionContext.default_workers_count - 1).clamp(1, 15)
       {% elsif flag?(:preview_mt) %}
-        # Legacy MT: `spawn` round-robins across CRYSTAL_WORKERS threads, one
-        # of which is the main thread.
-        ((ENV["CRYSTAL_WORKERS"]?.try(&.to_i?) || 4) - 1).clamp(0, 15)
+        # Legacy MT runs CRYSTAL_WORKERS scheduler threads, one of which is
+        # the main thread; workers go on the others (see `LegacyMT`).
+        (LegacyMT.thread_count - 1).clamp(0, 15)
       {% else %}
         0
       {% end %}
@@ -466,8 +468,11 @@ module Garnet
           end
         end
       {% elsif flag?(:preview_mt) %}
+        # Workers go round-robin on the scheduler threads other than this
+        # one, never on the thread that waits for them while another sits
+        # idle. A plain `spawn` could do both; see `LegacyMT`.
         @worker_count.times do |index|
-          spawn(name: "#{@name}.#{index}", same_thread: false) do
+          LegacyMT.spawn("#{@name}.#{index}", index) do
             @worker_fibers[index] = Fiber.current
             worker_loop(index)
           end
