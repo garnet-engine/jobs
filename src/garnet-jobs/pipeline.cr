@@ -28,8 +28,9 @@ module Garnet
   # The consumer, *setup* and *teardown* run on one dedicated thread (an
   # `Fiber::ExecutionContext::Isolated` with `-Dexecution_context`), so
   # thread-affine native state such as a GL context stays on that thread.
-  # With legacy `-Dpreview_mt` alone they still stay on one thread, but that
-  # thread may be shared with other fibers, including the main one.
+  # With legacy `-Dpreview_mt` alone they still stay on one thread, which
+  # may be shared with other fibers; it is a thread other than the one that
+  # created the pipeline unless `CRYSTAL_WORKERS` is 1.
   # Without multithreading, or with `threaded: false`, the consumer runs
   # inside `#push` on the calling thread with the same ordering, back-pressure
   # and error behavior.
@@ -216,7 +217,8 @@ module Garnet
       {% if flag?(:execution_context) %}
         Fiber::ExecutionContext::Isolated.new(@name) { consumer_loop }
       {% elsif flag?(:preview_mt) %}
-        spawn(name: @name, same_thread: false) { consumer_loop }
+        # Off the World thread whenever another scheduler thread exists.
+        LegacyMT.spawn(@name, LegacyMT.next_slot) { consumer_loop }
       {% end %}
     end
 
