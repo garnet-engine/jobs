@@ -11,8 +11,19 @@ permissions:
 
 jobs:
   test:
+    name: test (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: single-threaded
+            flags: ""
+          - name: preview_mt
+            flags: "-Dpreview_mt"
+          - name: execution_context
+            flags: "-Dpreview_mt -Dexecution_context"
     steps:
       - uses: actions/checkout@v4
 
@@ -24,7 +35,7 @@ jobs:
         run: shards install
 
       - name: Run specs
-        run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
+        run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec ${{ matrix.flags }}
 
   windows:
     runs-on: windows-latest

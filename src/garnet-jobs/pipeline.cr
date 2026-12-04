@@ -1,4 +1,5 @@
 require "./jobs"
+require "./release_queue"
 
 module Garnet
   # Hands one value per frame from the World thread to a consumer that owns
@@ -237,7 +238,20 @@ module Garnet
       end
     ensure
       run_teardown
+      retire_thread
       @stopped.close
+    end
+
+    # An `Isolated` context's thread ends with the consumer, so retire its
+    # release queue (see `ReleaseQueue.retire`) after teardown has closed
+    # the native resources it owned. Legacy `-Dpreview_mt` fibers share
+    # their thread with others, so their queue stays.
+    private def retire_thread : Nil
+      {% if flag?(:execution_context) %}
+        ReleaseQueue.retire
+      {% end %}
+    rescue ex
+      @error ||= ex
     end
   end
 

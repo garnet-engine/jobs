@@ -209,6 +209,29 @@ describe Garnet::Jobs do
   # Legacy -Dpreview_mt may run with CRYSTAL_WORKERS=1, so only execution
   # contexts guarantee extra threads.
   {% if flag?(:execution_context) %}
+    it "retires each worker's release queue when the pool closes" do
+      released = Atomic(Int32).new(0)
+      owners = [] of Thread
+      lock = Thread::Mutex.new
+      jobs = Garnet::Jobs.new(2)
+      futures = Array.new(8) do
+        jobs.submit do
+          lock.synchronize { owners << Thread.current }
+          Garnet::ReleaseQueue.current.enqueue { released.add(1); nil }
+          nil
+        end
+      end
+      futures.each(&.join)
+      workers = owners.reject(&.same?(Thread.current)).uniq!
+      workers.should_not be_empty
+      workers.each { |thread| Garnet::ReleaseQueue.for(thread).retired?.should be_false }
+      jobs.close
+      # Futures the queue couldn't take ran on this thread.
+      Garnet::ReleaseQueue.drain_current
+      released.get.should eq(8)
+      workers.each { |thread| Garnet::ReleaseQueue.for(thread).retired?.should be_true }
+    end
+
     it "spreads heavy chunks over more than one thread" do
       jobs = Garnet::Jobs.new(3)
       threads = Set(UInt64).new
