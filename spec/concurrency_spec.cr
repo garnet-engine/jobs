@@ -336,4 +336,26 @@ describe "Garnet::Jobs DAG & FiberGroup" do
       end
     end
   end
+
+  {% if flag?(:preview_mt) && flag?(:execution_context) %}
+    it "runs Garnet::OwnerThread on an Isolated execution context with FiberRWLock interop" do
+      lock = Garnet::FiberRWLock.new
+      caller_thread = Thread.current
+      worker_thread : Thread? = nil
+      channel = Channel(Int32).new(1)
+
+      owner = Garnet::OwnerThread.new("spec-owner") do
+        worker_thread = Thread.current
+        lock.write do
+          channel.send(42)
+        end
+      end
+
+      channel.receive.should eq(42)
+      owner.join
+      owner.running?.should be_false
+      worker_thread.should_not be_nil
+      worker_thread.same?(caller_thread).should be_false
+    end
+  {% end %}
 end
