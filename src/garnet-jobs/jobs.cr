@@ -1,5 +1,6 @@
 require "wait_group"
 require "./legacy_mt"
+require "./work_stealing_deque"
 
 # Base class for errors raised by Garnet's engine-level APIs.
 class Garnet::Error < Exception
@@ -129,13 +130,16 @@ module Garnet
     # atomic adds. Profiling builds turn it on.
     property? profiling = false
 
-    # Bounded FIFO of queued work, guarded by `@guard`. Preallocated, so
-    # queuing never allocates.
+    # Bounded global injection FIFO for submissions from non-worker threads,
+    # guarded by `@guard`. Worker threads push/pop lock-free on their own
+    # `WorkStealingDeque(Work)` and steal FIFO from peers.
     @ring : Array(Work?)
+    @deques : Array(WorkStealingDeque(Work))
     @head = 0
     @capacity : Int32
-    # Entries in `@ring`. Written under `@guard`; read without it by
-    # spinning workers.
+    # Entries in `@ring` (global injection queue).
+    @global_pending = Atomic(Int32).new(0)
+    # Total queued entries across `@ring` and all worker `@deques`.
     @pending = Atomic(Int32).new(0)
     # Spin lock for `@ring`, `@head` and `@sleepers`. Critical sections are
     # a few instructions; a pthread mutex under contention from spinning
@@ -148,6 +152,7 @@ module Garnet
     @spinners = Atomic(Int32).new(0)
     # Parked workers by index, guarded by `@guard`, and each worker's bell.
     @sleepers : Array(Int32)
+    @sleepers_count = Atomic(Int32).new(0)
     @bells : Array(Channel(Nil))
     @exited : WaitGroup
     @worker_fibers = [] of Fiber?
@@ -165,6 +170,7 @@ module Garnet
       @worker_count = PARALLEL ? workers : 0
       @capacity = capacity
       @ring = Array(Work?).new(capacity, nil)
+      @deques = Array(WorkStealingDeque(Work)).new(@worker_count) { WorkStealingDeque(Work).new }
       @sleepers = Array(Int32).new(@worker_count)
       # Capacity 1, and only rung by whoever removed the worker from
       # `@sleepers`, so ringing never blocks.
@@ -356,6 +362,7 @@ module Garnet
       parked = locked do
         list = @sleepers.dup
         @sleepers.clear
+        @sleepers_count.set(0, :release)
         list
       end
       parked.each { |index| @bells[index].send(nil) }
@@ -393,38 +400,63 @@ module Garnet
       end
     end
 
+    # Reserves one slot in the bounded total queue (`@pending <= @capacity`).
+    # Returns the new total pending count (`>= 1`), or `0` if closed or full.
+    private def reserve_pending_slot : Int32
+      current = @pending.get(:acquire)
+      loop do
+        return 0 if closed? || current >= @capacity
+        current, won = @pending.compare_and_set(current, current + 1, :sequentially_consistent, :acquire)
+        return current + 1 if won
+      end
+    end
+
     # Queues *work* without blocking or allocating. Returns false when the
     # queue is full or closed.
     #
-    # Wakes a parked worker only when no idle worker is spinning: a spinner
-    # picks the work up within a microsecond, while a wake-up costs this
-    # thread a few microseconds and the worker about ten more to start.
+    # Worker threads push lock-free onto their own `WorkStealingDeque`;
+    # non-worker threads (e.g. the World thread) inject into the bounded
+    # global ring. Wakes a parked worker only when no idle worker is spinning.
     private def offer(work : Work) : Bool
       @busy.add(1, :acquire_release)
       work.enqueued
-      queued = locked do
-        if closed? || @pending.get(:relaxed) >= @capacity
-          0
-        else
-          @ring[(@head + @pending.get(:relaxed)) % @capacity] = work
-          # Sequentially consistent, paired with the spinner count in
-          # `#park`: either this sees the spinner, or the spinner sees the work.
-          @pending.add(1) + 1
-        end
-      end
+      index = worker_index
+      queued = if index < @worker_count
+                 slot = reserve_pending_slot
+                 @deques[index].push_bottom(work) if slot > 0
+                 slot
+               else
+                 offer_global(work)
+               end
       if queued == 0
         work.dequeued
         @busy.sub(1, :acquire_release)
         return false
       end
-      wake if @spinners.get < queued
+      wake if @spinners.get(:sequentially_consistent) < queued
       true
+    end
+
+    private def offer_global(work : Work) : Int32
+      locked do
+        slot = reserve_pending_slot
+        next 0 if slot == 0
+        global_count = @global_pending.get(:relaxed)
+        @ring[(@head + global_count) % @capacity] = work
+        @global_pending.set(global_count + 1, :release)
+        slot
+      end
     end
 
     # Rings one parked worker's bell, if any worker is parked.
     private def wake : Nil
-      return if @sleepers.empty? # racy hint; a parker rechecks `@pending`
-      index = locked { @sleepers.pop? }
+      return if @sleepers_count.get(:sequentially_consistent) == 0
+      index = locked do
+        if popped = @sleepers.pop?
+          @sleepers_count.sub(1, :relaxed)
+          popped
+        end
+      end
       @bells[index].send(nil) if index
     end
 
@@ -441,17 +473,35 @@ module Garnet
       end
     end
 
-    # Takes the oldest queued work, if any.
-    private def take? : Work?
-      return nil if @pending.get(:relaxed) == 0
-      locked do
-        next nil if @pending.get(:relaxed) == 0
-        work = @ring[@head]
-        @ring[@head] = nil
-        @head = (@head + 1) % @capacity
-        @pending.sub(1)
-        work
+    # Takes work for worker *index*: local LIFO deque first (lock-free), then
+    # the global injection queue, then lock-free FIFO stealing from peers.
+    private def take?(index : Int32) : Work?
+      if work = @deques[index].pop_bottom?
+        @pending.sub(1, :acquire_release)
+        return work
       end
+      if @global_pending.get(:acquire) > 0
+        work = locked do
+          global_count = @global_pending.get(:relaxed)
+          next nil if global_count == 0
+          item = @ring[@head]
+          @ring[@head] = nil
+          @head = (@head + 1) % @capacity
+          @global_pending.set(global_count - 1, :release)
+          @pending.sub(1, :acquire_release)
+          item
+        end
+        return work if work
+      end
+      return nil if @worker_count <= 1 || @pending.get(:relaxed) == 0
+      1.upto(@worker_count - 1) do |offset|
+        victim = (index + offset) % @worker_count
+        if work = @deques[victim].steal?
+          @pending.sub(1, :acquire_release)
+          return work
+        end
+      end
+      nil
     end
 
     private def start_workers : Nil
@@ -482,7 +532,7 @@ module Garnet
 
     private def worker_loop(index : Int32) : Nil
       loop do
-        if work = take?
+        if work = take?(index)
           recruit(work, RECRUIT_FAN_OUT) if work.is_a?(Chunked)
           if profiling?
             started = Time.instant
@@ -495,8 +545,9 @@ module Garnet
           work.dequeued
           @busy.sub(1, :acquire_release)
         elsif closed?
-          # Queued work still runs after `#close`; exit once none is left.
-          break
+          # Queued work (including an in-flight push_bottom) drains before exit.
+          break if @pending.get(:acquire) == 0
+          Intrinsics.pause
         else
           park(index)
         end
@@ -519,15 +570,18 @@ module Garnet
     # Polls for `#spin`, then parks this worker until `#offer` or `#close`
     # rings its bell, unless work arrived in between.
     private def park(index : Int32) : Nil
-      @spinners.add(1)
+      @spinners.add(1, :sequentially_consistent)
       found = Jobs.spin_until(@spin) { @pending.get(:relaxed) > 0 || closed? }
-      @spinners.sub(1)
+      @spinners.sub(1, :sequentially_consistent)
       return if found
       parked = locked do
-        if @pending.get > 0 || closed?
+        @sleepers << index
+        @sleepers_count.add(1, :sequentially_consistent)
+        if @pending.get(:sequentially_consistent) > 0 || closed?
+          @sleepers.pop
+          @sleepers_count.sub(1, :relaxed)
           false
         else
-          @sleepers << index
           true
         end
       end

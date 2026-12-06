@@ -373,4 +373,29 @@ describe "Garnet::Jobs wake-up" do
     futures.sum(&.wait).should eq((1..32).sum)
     jobs.closed?.should be_true
   end
+
+  it "steals nested worker-submitted futures across peers without losing work" do
+    jobs = Garnet::Jobs.new(4, capacity: 256)
+    stolen = Atomic(Int32).new(0)
+    parent = jobs.submit do
+      parent_worker = jobs.worker_index
+      children = Array.new(64) do |i|
+        jobs.submit do
+          stolen.add(1) if jobs.worker_index != parent_worker && jobs.worker_index < jobs.worker_count
+          sleep 200.microseconds if Garnet::Jobs::PARALLEL
+          i + 1
+        end
+      end
+      children.sum(&.wait)
+    end
+    parent.wait.should eq((1..64).sum)
+    stolen.get.should be > 0 if Garnet::Jobs::EXECUTION_CONTEXTS
+    deadline = Time.instant + 1.second
+    until jobs.idle? || Time.instant > deadline
+      sleep 100.microseconds
+    end
+    jobs.idle?.should be_true
+  ensure
+    jobs.try &.close
+  end
 end
