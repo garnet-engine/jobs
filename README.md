@@ -24,11 +24,15 @@ use it without the ECS. `require "garnet-ecs"` also loads it.
   work-stealing deque (owner LIFO, concurrent thief FIFO).
 - `Garnet::SnapshotCell(T)`: wait-free single-writer / multi-reader atomic
   snapshot publication (single atomic acquire load, zero locks on reads).
-- `Garnet::RWLock` and `Garnet::FiberRWLock`: reader-writer locks with lock-free
-  uncontended reader fast paths. `RWLock` uses OS-thread blocking for raw OS
-  threads (audio mixing); `FiberRWLock` wraps `Sync::RWLock` so fibers in
-  `Fiber::ExecutionContext::Parallel` yield cleanly instead of stalling OS
-  threads.
+- `Garnet::OwnerThread`: dedicated OS thread backed by Crystal's
+  `Fiber::ExecutionContext::Isolated` (for render loops, audio mixing, asset
+  decoding, and editor background jobs) that automatically retires its
+  `Garnet::ReleaseQueue` on exit. Requires `-Dpreview_mt -Dexecution_context`
+  on native targets.
+- `Garnet::FiberRWLock`: fiber-aware reader-writer lock wrapping Crystal's
+  `Sync::RWLock` (lock-free uncontended reader fast path; yields fibers on
+  contention across `Parallel`, `Concurrent`, and `Isolated` execution
+  contexts).
 - `Garnet::Jobs#run_dag`, `Garnet::Jobs#run_all`, and `Garnet::FiberGroup`:
   lock-free dependency DAG execution on the worker pool and scoped multi-fiber
   fan-out (reusing a shared `Fiber::ExecutionContext::Parallel` under
