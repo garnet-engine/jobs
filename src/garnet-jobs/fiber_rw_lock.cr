@@ -4,11 +4,10 @@ module Garnet
   # Fiber-aware reader-writer lock backed by Crystal's `Sync::RWLock`
   # (nsync-based atomic lock-free fast path + fiber-yielding slow path).
   #
-  # Unlike `Garnet::RWLock` (which blocks OS threads on a `Thread::Mutex` and
-  # is designed for raw OS threads such as audio mixing callbacks),
-  # `FiberRWLock` suspends the calling fiber when contended so schedulers in
-  # `Fiber::ExecutionContext::Parallel` or `Concurrent` keep running other
-  # fibers without stalling or deadlocking.
+  # Suspends the calling fiber when contended so schedulers in
+  # `Fiber::ExecutionContext::Parallel`, `Concurrent`, or `Isolated`
+  # (`Garnet::OwnerThread`) keep running other fibers without stalling or
+  # deadlocking.
   #
   # Uncontended reads acquire via a single atomic CAS with zero mutexes or
   # syscalls, enabling many read-only systems or fibers (rendering extraction,
