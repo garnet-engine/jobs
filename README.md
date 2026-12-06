@@ -17,6 +17,22 @@ use it without the ECS. `require "garnet-ecs"` also loads it.
   owner thread, with back-pressure.
 - `Garnet::CommandQueue(T)`: a bounded, lock-free, allocation-free
   single-producer single-consumer ring.
+- `Garnet::MpscQueue(T)`: an unbounded, wait-free multi-producer / lock-free
+  single-consumer FIFO queue (Vyukov MPSC), designed for parallel ECS command
+  buffers and network packet handoff.
+- `Garnet::WorkStealingDeque(T)`: a lock-free, dynamically growing Chase-Lev
+  work-stealing deque (owner LIFO, concurrent thief FIFO).
+- `Garnet::SnapshotCell(T)`: wait-free single-writer / multi-reader atomic
+  snapshot publication (single atomic acquire load, zero locks on reads).
+- `Garnet::RWLock` and `Garnet::FiberRWLock`: reader-writer locks with lock-free
+  uncontended reader fast paths. `RWLock` uses OS-thread blocking for raw OS
+  threads (audio mixing); `FiberRWLock` wraps `Sync::RWLock` so fibers in
+  `Fiber::ExecutionContext::Parallel` yield cleanly instead of stalling OS
+  threads.
+- `Garnet::Jobs#run_dag`, `Garnet::Jobs#run_all`, and `Garnet::FiberGroup`:
+  lock-free dependency DAG execution on the worker pool and scoped multi-fiber
+  fan-out (reusing a shared `Fiber::ExecutionContext::Parallel` under
+  `-Dpreview_mt -Dexecution_context`).
 - `Garnet::ReleaseQueue`: native releases deferred from GC finalizers to the
   resource's owner thread. An owner thread calls `Garnet::ReleaseQueue.retire`
   as it exits: leftover releases run, its registry entry goes away, and later
