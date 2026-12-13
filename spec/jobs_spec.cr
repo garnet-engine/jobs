@@ -271,23 +271,27 @@ describe Garnet::Jobs do
   # Legacy -Dpreview_mt may run with CRYSTAL_WORKERS=1, so only execution
   # contexts guarantee extra threads.
   {% if flag?(:execution_context) %}
-    it "runs all workers on a single Parallel execution context" do
+    it "uses a shared Parallel context when burst wakeups are available and isolated workers otherwise" do
       jobs = Garnet::Jobs.new(4, name: "spec.parallel.pool")
       begin
-        ctx = jobs.execution_context.should_not be_nil
-        ctx.should be_a(Fiber::ExecutionContext::Parallel)
-        ctx.name.should eq("spec.parallel.pool")
-        ctx.capacity.should eq(4)
-
-        seen_contexts = Set(UInt64).new
+        seen_contexts = Set(Fiber::ExecutionContext).new
         lock = Thread::Mutex.new
         futures = Array.new(16) do
           jobs.submit do
-            lock.synchronize { seen_contexts << Fiber.current.execution_context.object_id }
+            lock.synchronize { seen_contexts << Fiber.current.execution_context }
           end
         end
         futures.each(&.join)
-        seen_contexts.should eq(Set{ctx.object_id})
+        seen_contexts.should_not be_empty
+        {% if Fiber::ExecutionContext::Parallel.has_method?(:scale_up) %}
+          ctx = jobs.execution_context.should_not be_nil
+          ctx.name.should eq("spec.parallel.pool")
+          ctx.capacity.should eq(4)
+          seen_contexts.to_a.should eq([ctx])
+        {% else %}
+          jobs.execution_context.should be_nil
+          seen_contexts.each { |ctx| ctx.should be_a(Fiber::ExecutionContext::Isolated) }
+        {% end %}
       ensure
         jobs.close
       end
@@ -317,7 +321,7 @@ describe Garnet::Jobs do
       end
     end
 
-    it "drains each worker's release queue without retiring shared ThreadPool threads on close" do
+    it "drains worker release queues and only retires dedicated threads on close" do
       released = Atomic(Int32).new(0)
       owners = [] of Thread
       lock = Thread::Mutex.new
@@ -337,9 +341,9 @@ describe Garnet::Jobs do
       # Futures the queue couldn't take ran on this thread.
       Garnet::ReleaseQueue.drain_current
       released.get.should eq(8)
-      # Parallel contexts share Crystal's global ThreadPool, so pooled OS
-      # threads must stay unretired for reuse.
-      workers.each { |thread| Garnet::ReleaseQueue.for(thread).retired?.should be_false }
+      workers.each do |thread|
+        Garnet::ReleaseQueue.for(thread).retired?.should eq(!Garnet::Jobs::SCALABLE_CONTEXT)
+      end
     end
 
     it "spreads heavy chunks over more than one thread" do

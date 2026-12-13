@@ -50,11 +50,16 @@ module Garnet
     PARALLEL = {{ flag?(:preview_mt) }}
 
     # True when the program also uses execution contexts
-    # (`-Dexecution_context`), the recommended threading mode. The pool then
-    # runs all workers on a single `Fiber::ExecutionContext::Parallel` (scaled
-    # up immediately on bursts via `Parallel#scale_up`), while ordinary `spawn`
-    # calls stay on the main thread.
+    # (`-Dexecution_context`), the recommended threading mode.
     EXECUTION_CONTEXTS = {{ flag?(:execution_context) }}
+
+    # A shared parallel scheduler needs explicit burst wakeups to fan out
+    # work within a single frame. Older runtimes use isolated workers.
+    {% if flag?(:execution_context) && Fiber::ExecutionContext::Parallel.has_method?(:scale_up) %}
+      SCALABLE_CONTEXT = true
+    {% else %}
+      SCALABLE_CONTEXT = false
+    {% end %}
 
     # Default number of items below which `World#par_query` runs on the
     # calling thread. See `docs/threading.md` for the measurements.
@@ -62,8 +67,8 @@ module Garnet
 
     # Default `#spin`: how long an idle worker polls before parking. Keeps
     # back-to-back dispatches (such as Box2D's per-step tasks) allocation-free
-    # and wake-free under `-Dexecution_context`, where the `Parallel` context
-    # has capacity equal to `@worker_count`. Zero under legacy `-Dpreview_mt`,
+    # and wake-free under `-Dexecution_context`, where each worker can
+    # run on its own thread. Zero under legacy `-Dpreview_mt`,
     # where workers may share threads with other fibers.
     DEFAULT_SPIN = {{ flag?(:execution_context) ? "50.microseconds".id : "Time::Span.zero".id }}
 
@@ -160,7 +165,7 @@ module Garnet
     @worker_fibers = [] of Fiber?
     {% if flag?(:execution_context) %}
       # The shared `Parallel` execution context backing this pool's workers,
-      # or `nil` when `@worker_count == 0`.
+      # or `nil` for isolated workers or when `@worker_count == 0`.
       getter execution_context : Fiber::ExecutionContext::Parallel? = nil
     {% end %}
     @completed = Atomic(Int64).new(0)
@@ -373,11 +378,11 @@ module Garnet
         list
       end
       parked.each { |index| @bells[index].send(nil) }
-      {% if flag?(:execution_context) %}
+      {% if SCALABLE_CONTEXT %}
         @execution_context.try(&.scale_up) unless parked.empty?
       {% end %}
       @exited.wait
-      {% if flag?(:execution_context) %}
+      {% if SCALABLE_CONTEXT %}
         @execution_context.try(&.resize(1))
       {% end %}
     end
@@ -472,7 +477,7 @@ module Garnet
       end
       return unless index
       @bells[index].send(nil)
-      {% if flag?(:execution_context) %}
+      {% if SCALABLE_CONTEXT %}
         if ctx = @execution_context
           active_workers = @worker_count - @sleepers_count.get(:relaxed)
           # Pass `active_workers + 1` (clamped internally to `capacity` by
@@ -530,7 +535,7 @@ module Garnet
     private def start_workers : Nil
       return if @worker_count == 0
       @worker_fibers = Array(Fiber?).new(@worker_count, nil)
-      {% if flag?(:execution_context) %}
+      {% if SCALABLE_CONTEXT %}
         # Single `Parallel` execution context for all workers of this pool.
         # Bursts fan out immediately via `Parallel#scale_up` in `#wake`,
         # avoiding Crystal's 100 ms `SYSMON` slow-parallelism ramp.
@@ -538,6 +543,13 @@ module Garnet
         @execution_context = context
         @worker_count.times do |index|
           @worker_fibers[index] = context.spawn(name: "#{@name}.#{index}") do
+            worker_loop(index)
+          end
+        end
+      {% elsif flag?(:execution_context) %}
+        @worker_count.times do |index|
+          Fiber::ExecutionContext::Isolated.new("#{@name}.#{index}") do
+            @worker_fibers[index] = Fiber.current
             worker_loop(index)
           end
         end
@@ -578,10 +590,13 @@ module Garnet
       end
     ensure
       {% if flag?(:execution_context) %}
-        # Drain any deferred releases queued on this OS thread before exiting,
-        # without retiring the shared ThreadPool thread itself.
         begin
-          Garnet::ReleaseQueue.drain_current
+          {% if SCALABLE_CONTEXT %}
+            # The shared thread may be reused by a different pool.
+            Garnet::ReleaseQueue.drain_current
+          {% else %}
+            Garnet::ReleaseQueue.retire
+          {% end %}
         rescue ex
           # A failed release must not keep `#close` from joining the worker.
           ex.inspect_with_backtrace(STDERR)
