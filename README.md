@@ -41,8 +41,10 @@ use it without the ECS. `require "garnet-ecs"` also loads it.
   resource's owner thread. An owner thread calls `Garnet::ReleaseQueue.retire`
   as it exits: leftover releases run, its registry entry goes away, and later
   releases for it run wherever they are finalized. With
-  `-Dexecution_context`, `Pipeline` consumers (after teardown) and `Jobs`
-  workers retire their own threads as they exit.
+  `-Dexecution_context`, `Pipeline` consumers and isolated `Jobs` workers
+  retire their threads on exit. On runtimes with `Parallel#scale_up` the
+  workers share one parallel context and drain the queues before parking
+  and on exit, leaving pooled threads available for reuse.
 - `Garnet::GCRuntime`: bdwgc scheduling switches (automatic collection on
   and off, explicit and unmapping collections, parallel marker start-up,
   `GC_do_blocking`), native-memory pressure accounting and a non-allocating
